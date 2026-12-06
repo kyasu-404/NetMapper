@@ -96,7 +96,8 @@ pub struct ScanJob {
 impl ScanJob {
     pub fn run(self) -> Result<ResultData> {
         let mut store = Store::open(&self.database, false)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .build()?;
         let (id, cancelled) = runtime.block_on(discovery::run_controlled(
@@ -124,12 +125,21 @@ pub fn compare(database: PathBuf, from: i64, to: i64) -> Result<ResultData> {
 }
 
 pub fn save(
+    database: PathBuf,
     path: PathBuf,
     snapshot: Arc<Snapshot>,
     format: Format,
     table: CsvTable,
+    include_raw: bool,
 ) -> Result<ResultData> {
-    export::file(&path, &snapshot, format, table)
+    let owned = if include_raw && matches!(format, Format::Json) {
+        let store = Store::open(&database, false)?;
+        Some(store.snapshot(snapshot.scan.id, true, true)?)
+    } else {
+        None
+    };
+    let source = owned.as_ref().unwrap_or(snapshot.as_ref());
+    export::file(&path, source, format, table)
         .with_context(|| format!("не удалось записать {}", path.display()))?;
     Ok(ResultData::Exported(path))
 }

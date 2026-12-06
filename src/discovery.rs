@@ -95,7 +95,7 @@ pub async fn run_controlled(
     } else {
         None
     };
-    let scan = store.start(targets)?;
+    let scan = db_blocking(|| store.start(targets))?;
     let config = Arc::new(config);
     let mut listen = control.stop.subscribe();
 
@@ -140,7 +140,7 @@ pub async fn run_controlled(
                     None => break,
                 }
                 if batch.len() >= BATCH_SIZE {
-                    store.save_targets(scan, &batch)?;
+                    db_blocking(|| store.save_targets(scan, &batch))?;
                     batch.clear();
                 }
             }
@@ -149,12 +149,22 @@ pub async fn run_controlled(
     control
         .progress
         .send_modify(|progress| progress.saving = true);
-    store.save_targets(scan, &batch)?;
-    store.finish(scan, stopping)?;
+    db_blocking(|| store.save_targets(scan, &batch))?;
+    db_blocking(|| store.finish(scan, stopping))?;
     if let Some(error) = worker_error {
         return Err(error);
     }
     Ok((scan, stopping))
+}
+
+fn db_blocking<T>(operation: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::current().runtime_flavor()
+        == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        tokio::task::block_in_place(operation)
+    } else {
+        operation()
+    }
 }
 
 async fn collect(
@@ -177,22 +187,27 @@ async fn collect(
         if let Some(collector) = collector {
             match collector.sessions(ip, &stop) {
                 Ok(sessions) => {
-                    for session in sessions {
+                    let count = sessions.len();
+                    for (attempt, session) in sessions.into_iter().enumerate() {
+                        let issue_start = asset.issues.len();
                         let (records, failure) =
                             inventory(&session, &mut asset, &settings.discovery).await;
                         raw = records;
                         // Version fallback is limited to transport failure and only
                         // uses versions explicitly listed in the selected profile.
-                        if !matches!(
+                        let retry_next = matches!(
                             failure,
                             Some(Failure::Issue(
                                 IssueKind::Timeout
                                     | IssueKind::ConnectionRefused
                                     | IssueKind::NoRoute
                             ))
-                        ) {
-                            break;
+                        ) && attempt + 1 < count;
+                        if retry_next {
+                            asset.issues.truncate(issue_start);
+                            continue;
                         }
+                        break;
                     }
                 }
                 Err(failure) => {

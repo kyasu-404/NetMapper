@@ -431,7 +431,7 @@ impl NetMapper {
         }
     }
 
-    fn workspace(&mut self, ui: &mut egui::Ui) {
+    fn workspace(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         theme::card().show(ui, |ui| {
             ui.set_min_width((ui.available_width() - 2.0).max(0.0));
             theme::title(ui, "Файл конфигурации");
@@ -445,6 +445,7 @@ impl NetMapper {
                     );
                     if ui.button("Выбрать файл…").clicked()
                         && let Some(path) = rfd::FileDialog::new()
+                            .set_parent(frame)
                             .add_filter("TOML", &["toml"])
                             .pick_file()
                     {
@@ -478,7 +479,7 @@ impl NetMapper {
         });
     }
 
-    fn scan_page(&mut self, ui: &mut egui::Ui) {
+    fn scan_page(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         if let Some(snapshot) = &self.snapshot {
             screens::metrics(ui, snapshot);
         }
@@ -494,7 +495,7 @@ impl NetMapper {
                 theme::title(ui, "Цели сканирования");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add_enabled(self.running.is_none(), egui::Button::new("Импорт целей…")).clicked()
-                        && let Some(file) = rfd::FileDialog::new().add_filter("Список адресов", &["txt"]).pick_file() {
+                        && let Some(file) = rfd::FileDialog::new().set_parent(frame).add_filter("Список адресов", &["txt"]).pick_file() {
                         let mut bytes = self.draft.len().min(8 * 1024 * 1024) as u64;
                         self.launch(ui.ctx(), "Читаю список целей…", None, move || {
                             targets::input_file(&file, &mut bytes).map(ResultData::Imported)
@@ -564,16 +565,16 @@ impl NetMapper {
         }
     }
 
-    fn pages(&mut self, ui: &mut egui::Ui) {
+    fn pages(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         if self.project.is_none() || self.page == Page::Settings {
-            self.workspace(ui);
+            self.workspace(ui, frame);
             return;
         }
         match self.page {
             Page::Scan => {
                 ScrollArea::vertical()
                     .id_salt("scan")
-                    .show(ui, |ui| self.scan_page(ui))
+                    .show(ui, |ui| self.scan_page(ui, frame))
                     .inner
             }
             Page::Devices | Page::Topology | Page::Export => {
@@ -600,15 +601,26 @@ impl NetMapper {
                         }
                     }
                     Page::Export => {
-                        if let Some((path, format, table)) =
+                        if let Some((path, format, table, include_raw)) =
                             self.export
-                                .show(ui, snapshot.scan.id, self.running.is_none())
+                                .show(ui, frame, snapshot.scan.id, self.running.is_none())
+                            && let Some(project) = &self.project
                         {
+                            let database = project.database.clone();
                             self.launch(
                                 ui.ctx(),
                                 "Записываю файл…",
                                 None,
-                                move || tasks::save(path, snapshot, format, table),
+                                move || {
+                                    tasks::save(
+                                        database,
+                                        path,
+                                        snapshot,
+                                        format,
+                                        table,
+                                        include_raw,
+                                    )
+                                },
                             );
                         }
                     }
@@ -649,7 +661,7 @@ fn password(ui: &mut egui::Ui, id: &str, label: &str, value: &mut String) {
 }
 
 impl eframe::App for NetMapper {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll(ctx);
         if ctx.input(|input| input.viewport().close_requested())
             && let Some((control, _)) = self
@@ -672,7 +684,7 @@ impl eframe::App for NetMapper {
                 ui.spacing_mut().interact_size = Vec2::new(40.0, 29.0);
                 self.header(ui);
                 self.banner(ui);
-                self.pages(ui);
+                self.pages(ui, frame);
             });
     }
 }

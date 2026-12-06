@@ -328,7 +328,36 @@ impl SnmpClient for Session {
     }
 }
 
+fn is_binary_oid(oid: &[u32]) -> bool {
+    use crate::mib;
+    let col = |prefix: &[u32], columns: &[u32]| {
+        oid.strip_prefix(prefix)
+            .and_then(|rest| rest.first())
+            .is_some_and(|column| columns.contains(column))
+    };
+    col(mib::IF, &[6])
+        || col(mib::VLAN_CURRENT, &[4, 5])
+        || col(mib::VLAN_STATIC, &[2, 4])
+        || col(mib::LLDP_LOCAL, &[6])
+        || col(mib::LLDP_REMOTE, &[12])
+        || col(mib::IP_NEIGHBOR, &[4])
+        || col(mib::ARP, &[2])
+}
+
+fn contains_secret(value: &[u8], secrets: &[Vec<u8>]) -> bool {
+    secrets.iter().any(|secret| {
+        if secret.len() >= 8 {
+            value
+                .windows(secret.len())
+                .any(|window| window == secret.as_slice())
+        } else {
+            value == secret.as_slice()
+        }
+    })
+}
+
 fn convert(binding: VarBind, secrets: &[Vec<u8>]) -> Binding {
+    let oid = binding.oid.arcs().to_vec();
     let value = match binding.value {
         Value::Integer(value) => Data::Integer(value.into()),
         Value::Counter32(value)
@@ -337,10 +366,7 @@ fn convert(binding: VarBind, secrets: &[Vec<u8>]) -> Binding {
         | Value::TimeTicks(value) => Data::Unsigned(value.into()),
         Value::Counter64(value) => Data::Unsigned(value),
         Value::OctetString(value) | Value::Opaque(value) | Value::Nsap(value) => {
-            if secrets
-                .iter()
-                .any(|secret| value.windows(secret.len()).any(|window| window == secret))
-            {
+            if !is_binary_oid(&oid) && contains_secret(&value, secrets) {
                 Data::Redacted
             } else {
                 Data::Octets(value.to_vec())
@@ -352,10 +378,7 @@ fn convert(binding: VarBind, secrets: &[Vec<u8>]) -> Binding {
         Value::EndOfMibView => Data::End,
         _ => Data::Null,
     };
-    Binding {
-        oid: binding.oid.arcs().to_vec(),
-        value,
-    }
+    Binding { oid, value }
 }
 
 pub fn io_issue(error: &io::Error) -> IssueKind {
@@ -390,4 +413,49 @@ fn classify(error: &Error) -> Failure {
         },
     };
     Failure::Issue(kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_community_does_not_redact_unrelated_text_or_binary_macs() {
+        let secrets = vec![
+            b"ro".to_vec(),
+            b"1".to_vec(),
+            b"\x02\x10\x20\x30\x40\x50".to_vec(),
+        ];
+
+        let descr = VarBind::new(
+            Oid::new([1, 3, 6, 1, 2, 1, 1, 1, 0]),
+            Value::OctetString(Bytes::from_static(b"Router Broadcom Port 1")),
+        );
+        assert_eq!(
+            convert(descr, &secrets).value,
+            Data::Octets(b"Router Broadcom Port 1".to_vec())
+        );
+
+        let exact_short = VarBind::new(
+            Oid::new([1, 3, 6, 1, 2, 1, 1, 1, 0]),
+            Value::OctetString(Bytes::from_static(b"ro")),
+        );
+        assert_eq!(convert(exact_short, &secrets).value, Data::Redacted);
+
+        let mac = VarBind::new(
+            Oid::new([1, 3, 6, 1, 2, 1, 2, 2, 1, 6, 7]),
+            Value::OctetString(Bytes::from_static(b"\x02\x10\x20\x30\x40\x50")),
+        );
+        assert_eq!(
+            convert(mac, &secrets).value,
+            Data::Octets(vec![0x02, 0x10, 0x20, 0x30, 0x40, 0x50])
+        );
+
+        let long_secret = vec![b"super-secret-auth".to_vec()];
+        let leaked = VarBind::new(
+            Oid::new([1, 3, 6, 1, 2, 1, 1, 1, 0]),
+            Value::OctetString(Bytes::from_static(b"prefix super-secret-auth suffix")),
+        );
+        assert_eq!(convert(leaked, &long_secret).value, Data::Redacted);
+    }
 }

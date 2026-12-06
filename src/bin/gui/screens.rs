@@ -320,20 +320,46 @@ fn data_row(ui: &mut egui::Ui, name: &str, value: &str) {
     }
 }
 
+fn format_speed(bps: u64) -> String {
+    let format_unit = |unit: u64, suffix: &str| {
+        if bps.is_multiple_of(unit) {
+            format!("{} {suffix}", bps / unit)
+        } else {
+            let value = format!("{:.2}", bps as f64 / unit as f64);
+            let trimmed = value.trim_end_matches('0').trim_end_matches('.');
+            format!("{trimmed} {suffix}")
+        }
+    };
+    if bps >= 1_000_000_000 {
+        format_unit(1_000_000_000, "Гбит/с")
+    } else if bps >= 1_000_000 {
+        format_unit(1_000_000, "Мбит/с")
+    } else if bps >= 1_000 {
+        format_unit(1_000, "Кбит/с")
+    } else {
+        format!("{bps} бит/с")
+    }
+}
+
 fn interfaces(ui: &mut egui::Ui, asset: &Asset) {
+    const ROW_HEIGHT: f32 = 28.0;
     if asset.interfaces.is_empty() {
         return;
     }
     ui.collapsing(
         format!("Интерфейсы · {}", asset.interfaces.len()),
         |ui| {
+            let row_spacing = ui.spacing().item_spacing.y;
             ScrollArea::both()
                 .id_salt("interfaces")
                 .max_height(280.0)
-                .show_rows(ui, 25.0, asset.interfaces.len() + 1, |ui, range| {
+                .show_rows(ui, ROW_HEIGHT, asset.interfaces.len() + 1, |ui, range| {
                     Grid::new("interface_rows")
                         .striped(true)
-                        .spacing(Vec2::new(14.0, 7.0))
+                        .start_row(range.start)
+                        .min_row_height(ROW_HEIGHT)
+                        .min_col_width(72.0)
+                        .spacing(Vec2::new(14.0, row_spacing))
                         .show(ui, |ui| {
                             for row in range {
                                 if let Some(index) = row.checked_sub(1) {
@@ -350,7 +376,7 @@ fn interfaces(ui: &mut egui::Ui, asset: &Asset) {
                                     ui.label(
                                         iface
                                             .speed_bps
-                                            .map(|speed| format!("{} Мбит/с", speed as f64 / 1e6))
+                                            .map(format_speed)
                                             .unwrap_or_else(|| "—".into()),
                                     );
                                     let state = match iface.oper_status {
@@ -532,6 +558,15 @@ mod tests {
         comparison.set_scans(&[finished(2), finished(1)]);
         assert_eq!((comparison.from, comparison.to), (Some(1), Some(2)));
     }
+
+    #[test]
+    fn speed_formatting_avoids_float_artifacts() {
+        assert_eq!(format_speed(10_000_000_000), "10 Гбит/с");
+        assert_eq!(format_speed(2_500_000_000), "2.5 Гбит/с");
+        assert_eq!(format_speed(100_000_000), "100 Мбит/с");
+        assert_eq!(format_speed(1_544_000), "1.54 Мбит/с");
+        assert_eq!(format_speed(64_000), "64 Кбит/с");
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -578,15 +613,17 @@ impl ExportKind {
 pub struct ExportForm {
     kind: ExportKind,
     path: String,
+    include_raw: bool,
 }
 
 impl ExportForm {
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
+        frame: &eframe::Frame,
         scan: i64,
         ready: bool,
-    ) -> Option<(PathBuf, Format, CsvTable)> {
+    ) -> Option<(PathBuf, Format, CsvTable, bool)> {
         let mut job = None;
         theme::card().show(ui, |ui| {
             ui.set_min_width((ui.available_width() - 2.0).max(0.0));
@@ -606,6 +643,9 @@ impl ExportForm {
                             ui.selectable_value(&mut self.kind, kind, kind.label());
                         }
                     });
+                if self.kind == ExportKind::Json {
+                    ui.checkbox(&mut self.include_raw, "Включить сырые SNMP-наблюдения");
+                }
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() - 124.0).max(140.0);
                     ui.add_sized(
@@ -615,6 +655,7 @@ impl ExportForm {
                     if ui.button("Выбрать…").clicked() {
                         let extension = self.kind.extension();
                         if let Some(path) = rfd::FileDialog::new()
+                            .set_parent(frame)
                             .add_filter(extension, &[extension])
                             .set_file_name(format!("netmapper-{scan}.{extension}"))
                             .save_file()
@@ -632,7 +673,8 @@ impl ExportForm {
                         .clicked()
                     {
                         let (format, table) = self.kind.format();
-                        job = Some((PathBuf::from(self.path.trim()), format, table));
+                        let include_raw = self.kind == ExportKind::Json && self.include_raw;
+                        job = Some((PathBuf::from(self.path.trim()), format, table, include_raw));
                     }
                 });
             });

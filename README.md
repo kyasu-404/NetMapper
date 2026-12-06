@@ -16,7 +16,7 @@ NetMapper — утилита на Rust для инвентаризации се�
 cargo build --release --locked --features gui --bin netmapper-gui
 ```
 
-Для Linux используйте обычную цель GNU и графическую сессию X11 или XWayland с OpenGL. Диалоги выбора файлов на Linux используют XDG Desktop Portal. Путь к конфигурации или файлу экспорта также можно ввести прямо в окне. Консольная сборка по-прежнему запускается командой `cargo run -- …`.
+Для Linux используйте обычную цель GNU и графическую сессию Wayland, X11 или XWayland с OpenGL. Диалоги выбора файлов на Linux используют XDG Desktop Portal. Путь к конфигурации или файлу экспорта также можно ввести прямо в окне. Консольная сборка по-прежнему запускается командой `cargo run -- …`.
 
 ## Быстрый запуск
 
@@ -43,6 +43,7 @@ netmapper doctor
 
 ```text
 netmapper scans
+netmapper scans --recover
 netmapper devices show "<device-id>"
 netmapper doctor --device "<device-id>"
 netmapper topology --scan 2 --format json

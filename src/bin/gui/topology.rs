@@ -158,10 +158,13 @@ impl TopologyView {
             Stroke::new(1.0_f32, theme::LINE),
             StrokeKind::Inside,
         );
-        for &(edge, a, b) in &drawing.links {
+        for &(edge, a_idx, b_idx, slot, count) in &drawing.links {
             let link = &graph.links[edge];
-            let a = transform(drawing.points[&a]);
-            let b = transform(drawing.points[&b]);
+            let p_a = transform(drawing.points[&a_idx]);
+            let p_b = transform(drawing.points[&b_idx]);
+            let offset = parallel_offset(slot, count, p_a, p_b, a_idx < b_idx);
+            let a = p_a + offset;
+            let b = p_b + offset;
             if !Rect::from_two_pos(a, b).expand(2.0).intersects(area) {
                 continue;
             }
@@ -412,9 +415,23 @@ fn confidence_label(confidence: Confidence) -> &'static str {
     }
 }
 
+fn parallel_offset(slot: usize, count: usize, a: Pos2, b: Pos2, forward: bool) -> Vec2 {
+    if count <= 1 {
+        return Vec2::ZERO;
+    }
+    let dir = if forward { b - a } else { a - b };
+    let len = dir.length();
+    if len <= f32::EPSILON {
+        return Vec2::ZERO;
+    }
+    let normal = vec2(-dir.y / len, dir.x / len);
+    let centered = slot as f32 - (count - 1) as f32 * 0.5;
+    normal * (centered * 8.0)
+}
+
 struct Drawing {
     points: BTreeMap<usize, Pos2>,
-    links: Vec<(usize, usize, usize)>,
+    links: Vec<(usize, usize, usize, usize, usize)>,
     bounds: Rect,
     total_nodes: usize,
     total_links: usize,
@@ -462,13 +479,28 @@ impl Drawing {
         nodes.truncate(NODE_LIMIT);
         let selected: BTreeSet<_> = nodes.iter().copied().collect();
         let total_links = edges.len();
-        let links: Vec<_> = edges
+        let visible_links: Vec<_> = edges
             .into_iter()
             .filter(|(_, a, b)| selected.contains(a) && selected.contains(b))
             .take(LINK_LIMIT)
             .collect();
+        let mut pair_totals = BTreeMap::<(usize, usize), usize>::new();
+        for &(_, a, b) in &visible_links {
+            *pair_totals.entry((a.min(b), a.max(b))).or_default() += 1;
+        }
+        let mut pair_slots = BTreeMap::<(usize, usize), usize>::new();
+        let links: Vec<_> = visible_links
+            .into_iter()
+            .map(|(edge, a, b)| {
+                let pair = (a.min(b), a.max(b));
+                let slot = pair_slots.entry(pair).or_default();
+                let current = *slot;
+                *slot += 1;
+                (edge, a, b, current, pair_totals[&pair])
+            })
+            .collect();
         let mut adjacent = BTreeMap::<usize, BTreeSet<usize>>::new();
-        for &(_, a, b) in &links {
+        for &(_, a, b, _, _) in &links {
             adjacent.entry(a).or_default().insert(b);
             adjacent.entry(b).or_default().insert(a);
         }
@@ -526,5 +558,23 @@ impl Drawing {
             total_nodes,
             total_links,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_links_receive_distinct_symmetric_offsets() {
+        let a = pos2(0.0, 0.0);
+        let b = pos2(100.0, 0.0);
+        assert_eq!(parallel_offset(0, 1, a, b, true), Vec2::ZERO);
+        let first = parallel_offset(0, 2, a, b, true);
+        let second = parallel_offset(1, 2, a, b, true);
+        assert_ne!(first, second);
+        assert!((first + second).length() < 1e-4);
+        assert_eq!(first.x, 0.0);
+        assert!(first.y.abs() > 0.0);
     }
 }

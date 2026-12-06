@@ -66,6 +66,9 @@ async fn tcp(ip: IpAddr, port: u16, limit: Duration, rate: &Rate) -> Result<(), 
 }
 
 #[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
 fn ping_command(ip: IpAddr, limit: Duration) -> Command {
     let executable = std::env::var_os("SystemRoot")
         .map(std::path::PathBuf::from)
@@ -75,14 +78,33 @@ fn ping_command(ip: IpAddr, limit: Duration) -> Command {
         );
     let mut command = Command::new(executable);
     command
+        .creation_flags(CREATE_NO_WINDOW)
         .args([if ip.is_ipv4() { "-4" } else { "-6" }, "-n", "1", "-w"])
-        .arg(limit.as_millis().to_string())
+        .arg(limit.as_millis().max(1).to_string())
         .arg(ip.to_string());
     command
 }
 
+#[cfg_attr(windows, allow(dead_code))]
+fn unix_timeout_arg(limit: Duration) -> String {
+    if cfg!(target_os = "macos") {
+        limit.as_millis().max(1).to_string()
+    } else {
+        // Integer seconds work across iputils, BusyBox (Alpine), and BSD ping.
+        limit.as_millis().div_ceil(1000).max(1).to_string()
+    }
+}
+
 #[cfg(not(windows))]
 fn ping_command(ip: IpAddr, limit: Duration) -> Command {
+    if cfg!(target_os = "macos") {
+        let mut command = Command::new(if ip.is_ipv4() { "ping" } else { "ping6" });
+        command
+            .args(["-n", "-c", "1", "-W"])
+            .arg(unix_timeout_arg(limit))
+            .arg(ip.to_string());
+        return command;
+    }
     let mut command = Command::new("ping");
     command
         .args([
@@ -92,7 +114,7 @@ fn ping_command(ip: IpAddr, limit: Duration) -> Command {
             "1",
             "-W",
         ])
-        .arg(format!("{:.3}", limit.as_secs_f64()))
+        .arg(unix_timeout_arg(limit))
         .arg(ip.to_string());
     command
 }
@@ -123,5 +145,37 @@ async fn ping(ip: IpAddr, limit: Duration, rate: &Rate) -> io::Result<bool> {
         }
         Ok(Err(error)) => Err(error),
         Err(_) => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ping_timeout_argument_is_portable() {
+        let unix_arg = unix_timeout_arg(Duration::from_millis(1500));
+        assert!(
+            !unix_arg.contains('.'),
+            "fractional -W breaks BusyBox/old iputils: {unix_arg}"
+        );
+        assert_eq!(unix_timeout_arg(Duration::from_millis(10)), "1");
+
+        let cmd = ping_command("192.0.2.1".parse().unwrap(), Duration::from_millis(1500));
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        #[cfg(not(windows))]
+        {
+            let w_pos = args.iter().position(|a| a == "-W").expect("-W flag");
+            assert!(!args[w_pos + 1].contains('.'));
+        }
+        #[cfg(windows)]
+        {
+            assert!(args.contains(&"1500".to_string()));
+            assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+        }
     }
 }

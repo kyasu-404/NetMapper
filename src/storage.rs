@@ -86,8 +86,16 @@ impl Store {
         if create {
             flags |= OpenFlags::SQLITE_OPEN_CREATE;
         }
-        let db = Connection::open_with_flags(path, flags)
-            .with_context(|| format!("cannot open database {}", path.display()))?;
+        let db = Connection::open_with_flags(path, flags).with_context(|| {
+            if !create && !path.exists() {
+                format!(
+                    "cannot open database {} (create it with netmapper init)",
+                    path.display()
+                )
+            } else {
+                format!("cannot open database {}", path.display())
+            }
+        })?;
         Self::configure(db)
     }
 
@@ -98,6 +106,8 @@ impl Store {
     fn configure(mut db: Connection) -> Result<Self> {
         db.busy_timeout(Duration::from_secs(10))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
+        let _: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         ensure!(
@@ -190,6 +200,20 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn recover_interrupted(&mut self) -> Result<Vec<i64>> {
+        let ids: Vec<i64> = {
+            let mut query = self
+                .0
+                .prepare("SELECT id FROM scan_runs WHERE status='running' ORDER BY id")?;
+            let rows = query.query_map([], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for &id in &ids {
+            self.finish(id, true)?;
+        }
+        Ok(ids)
     }
 
     pub fn latest(&self) -> Result<i64> {
@@ -433,27 +457,41 @@ fn identity_history(db: &Connection, before: i64) -> Result<Vec<Device>> {
         "WITH latest AS (
             SELECT d.id,d.scan_id,d.details, row_number() OVER (PARTITION BY d.id ORDER BY d.scan_id DESC) AS position
             FROM devices d JOIN scan_runs s ON s.id=d.scan_id WHERE d.scan_id < ?1 AND s.status='complete'
-         ) SELECT id,scan_id,details FROM latest WHERE position=1",
+         ) SELECT id,details FROM latest WHERE position=1 ORDER BY id",
     )?;
-    let mut interface =
-        db.prepare("SELECT details FROM interfaces WHERE scan_id=?1 AND device_id=?2")?;
     let mut rows = statement.query([before])?;
-    let mut devices = Vec::new();
+    let mut devices = BTreeMap::<String, Device>::new();
     while let Some(row) = rows.next()? {
-        let details: String = row.get(2)?;
-        let mut device: Device = serde_json::from_str(&details)?;
-        if let Some(asset) = &mut device.asset {
-            let mut interfaces =
-                interface.query(params![row.get::<_, i64>(1)?, row.get::<_, String>(0)?])?;
-            while let Some(data) = interfaces.next()? {
-                asset
-                    .interfaces
-                    .push(serde_json::from_str(&data.get::<_, String>(0)?)?);
-            }
-            devices.push(device);
+        let id: String = row.get(0)?;
+        let details: String = row.get(1)?;
+        let device: Device = serde_json::from_str(&details)?;
+        if device.asset.is_some() {
+            devices.insert(id, device);
         }
     }
-    Ok(devices)
+    if devices.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut interface_query = db.prepare(
+        "WITH latest AS (
+            SELECT d.id,d.scan_id, row_number() OVER (PARTITION BY d.id ORDER BY d.scan_id DESC) AS position
+            FROM devices d JOIN scan_runs s ON s.id=d.scan_id WHERE d.scan_id < ?1 AND s.status='complete'
+         )
+         SELECT i.device_id,i.details
+         FROM interfaces i
+         JOIN latest l ON l.scan_id=i.scan_id AND l.id=i.device_id
+         WHERE l.position=1
+         ORDER BY i.device_id,i.if_index",
+    )?;
+    let mut rows = interface_query.query([before])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let details: String = row.get(1)?;
+        if let Some(asset) = devices.get_mut(&id).and_then(|d| d.asset.as_mut()) {
+            asset.interfaces.push(serde_json::from_str(&details)?);
+        }
+    }
+    Ok(devices.into_values().collect())
 }
 
 fn load_children(db: &Connection, scan: i64, devices: &mut BTreeMap<String, Device>) -> Result<()> {

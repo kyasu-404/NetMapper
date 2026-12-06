@@ -44,14 +44,16 @@ pub fn lines(text: &str) -> impl Iterator<Item = &str> {
 pub fn input_file(path: &Path, total_bytes: &mut u64) -> Result<String> {
     const LIMIT: u64 = 8 * 1024 * 1024;
     ensure!(*total_bytes <= LIMIT, "target files exceed 8 MiB total");
-    let mut contents = String::new();
+    let mut bytes = Vec::new();
     File::open(path)
         .with_context(|| format!("cannot open {}", path.display()))?
         .take(LIMIT + 1 - *total_bytes)
-        .read_to_string(&mut contents)
-        .with_context(|| format!("cannot read {} as UTF-8", path.display()))?;
-    let total = *total_bytes + contents.len() as u64;
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let total = *total_bytes + bytes.len() as u64;
     ensure!(total <= LIMIT, "target files exceed 8 MiB total");
+    let contents = String::from_utf8(bytes)
+        .with_context(|| format!("cannot read {} as UTF-8", path.display()))?;
     *total_bytes = total;
     Ok(contents)
 }

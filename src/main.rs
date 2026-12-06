@@ -53,7 +53,11 @@ enum Command {
         dry_run: bool,
     },
     /// List saved scans.
-    Scans,
+    Scans {
+        /// Finalize any interrupted scans left in the running state as cancelled.
+        #[arg(long)]
+        recover: bool,
+    },
     /// Show discovered devices.
     Devices {
         /// Snapshot ID. Defaults to the latest finalized snapshot.
@@ -207,10 +211,20 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         .await;
     }
 
-    let store = Store::open(&database, false)?;
+    let mut store = Store::open(&database, false)?;
     let mut output = io::stdout().lock();
     match cli.command {
-        Command::Scans => {
+        Command::Scans { recover } => {
+            if recover {
+                let ids = store.recover_interrupted()?;
+                if !ids.is_empty() {
+                    eprintln!(
+                        "Recovered {} interrupted scan(s): {}",
+                        ids.len(),
+                        export::joined(&ids)
+                    );
+                }
+            }
             for scan in store.scan_list()? {
                 writeln!(
                     output,

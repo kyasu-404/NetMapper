@@ -305,6 +305,14 @@ pub fn build(mut assets: Vec<Asset>, prior: &[Device]) -> Graph {
             });
             edge.a.interface = edge.a.interface.or(a.interface);
             edge.b.interface = edge.b.interface.or(b.interface);
+            if protocol == "lldp" && !edge.conflict {
+                if kind == LinkKind::Physical {
+                    edge.kind = LinkKind::Physical;
+                }
+                if confidence == Confidence::High {
+                    edge.confidence = Confidence::High;
+                }
+            }
             edge.sources.push(source);
             edge.vlans.extend(vlans);
             edge.last_seen = edge.last_seen.max(evidence.observed_at);
@@ -323,6 +331,9 @@ pub fn build(mut assets: Vec<Asset>, prior: &[Device]) -> Graph {
                     edge.conflict |= repeated_ports.contains(&port)
                         || claims.get(&port).is_some_and(|peers| peers.len() > 1);
                 }
+            }
+            if is_aggregate(&edge.a, &index) || is_aggregate(&edge.b, &index) {
+                edge.kind = LinkKind::Logical;
             }
             if edge.conflict {
                 graph.warnings.push(format!(
@@ -577,19 +588,69 @@ fn compatible(a: &Asset, b: &Asset) -> bool {
         && !matches!((&a.system.vendor, &b.system.vendor), (Some(a), Some(b)) if a != b)
 }
 
+fn same_hardware(a: &Asset, b: &Asset) -> bool {
+    if matches!((&a.chassis, &b.chassis), (Some(x), Some(y)) if x == y) {
+        return true;
+    }
+    if matches!(
+        (
+            &a.system.vendor,
+            &a.system.serial,
+            &b.system.vendor,
+            &b.system.serial
+        ),
+        (Some(v1), Some(s1), Some(v2), Some(s2)) if v1 == v2 && s1 == s2
+    ) {
+        return true;
+    }
+    let a_macs: BTreeSet<_> = a
+        .interfaces
+        .iter()
+        .filter_map(|i| i.mac.as_deref())
+        .filter(|mac| usable_mac(mac))
+        .collect();
+    !a_macs.is_empty()
+        && b.interfaces
+            .iter()
+            .filter_map(|i| i.mac.as_deref())
+            .any(|mac| a_macs.contains(mac))
+}
+
 fn merge_aliases(assets: Vec<Asset>) -> Vec<Asset> {
     let mut primaries: Vec<Asset> = Vec::new();
     let mut address_owners = BTreeMap::<IpAddr, Vec<usize>>::new();
     for asset in assets {
-        let owner = address_owners.get(&asset.polled_ip).and_then(|owners| unique(owners))
-            .copied().filter(|&idx| {
+        let owner = address_owners
+            .get(&asset.polled_ip)
+            .and_then(|owners| unique(owners))
+            .copied()
+            .filter(|&idx| {
                 let other = &primaries[idx];
-                other.snmp && compatible(other, &asset)
-                    && (!asset.snmp || (asset.addresses.contains(&other.polled_ip)
-                        && matches!((&asset.chassis, &other.chassis), (Some(a), Some(b)) if a == b)))
+                other.snmp
+                    && compatible(other, &asset)
+                    && (!asset.snmp
+                        || (asset.addresses.contains(&other.polled_ip)
+                            && same_hardware(&asset, other)))
             });
         if let Some(idx) = owner {
             let other = &mut primaries[idx];
+            other.responsive |= asset.responsive;
+            other.icmp = match (other.icmp, asset.icmp) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                _ => None,
+            };
+            for port in asset.tcp_open {
+                if !other.tcp_open.contains(&port) {
+                    other.tcp_open.push(port);
+                }
+            }
+            other.tcp_open.sort_unstable();
+            for issue in asset.issues {
+                if !other.issues.contains(&issue) {
+                    other.issues.push(issue);
+                }
+            }
             for ip in asset.addresses {
                 if !other.addresses.contains(&ip) {
                     other.addresses.push(ip);
