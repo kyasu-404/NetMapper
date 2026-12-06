@@ -1,0 +1,30 @@
+[general]
+database = "netmapper.db"
+log_level = "info"
+default_timeout_ms = 1500
+retries = 1
+concurrency = 16
+requests_per_second = 100
+# default_profile = "office"
+
+[discovery]
+icmp_enabled = true
+tcp_ports = []
+snmp_enabled = true
+max_targets = 4096
+allow_large_scans = false
+max_table_entries = 50000
+store_raw = false
+
+[profiles.office]
+snmp_versions = ["v3"]
+username = "netmapper-readonly"
+security_level = "authPriv"
+auth_protocol = "sha256"
+auth_password_env = "NETMAPPER_OFFICE_AUTH"
+privacy_password_env = "NETMAPPER_OFFICE_PRIV"
+
+# Optional SNMPv2c profile. Supply a read-only community.
+# [profiles.legacy]
+# snmp_versions = ["v2c"]
+# community_env = "NETMAPPER_LEGACY_COMMUNITY"
